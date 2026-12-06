@@ -54,6 +54,9 @@ const pendingCreatedTabs: chrome.tabs.Tab[] = [];
 const queuedEndTabWindows: number[] = [];
 const endTabCreationsByWindow = new Map<number, Set<Promise<void>>>();
 const endTabIds = new Set<number>();
+const restoringTabs = new Set<number>();
+const restoredWindows = new Set<number>();
+const popupOrigins = new Map<number, chrome.windows.Bounds & { incognito: boolean }>();
 const pendingNewTabUrls = new Map<number, {
   tab: chrome.tabs.Tab;
   referenceTabId?: number;
@@ -602,8 +605,12 @@ function moveTabsToWindow(
     onComplete();
     return;
   }
+  const origin = popupOrigins.get(popupWindowId);
   chrome.tabs.move(tabIds, { windowId: targetWindowId, index: moveIndex }, () => {
     const moveError = chrome.runtime.lastError?.message;
+    if (!moveError && origin) {
+      chrome.storage.session.set(Object.fromEntries(tabIds.map(id => [`popupOrigin:${id}`, origin])));
+    }
     if (!popupOperationIsActive(operationGeneration)) {
       onComplete();
       return;
@@ -1045,6 +1052,7 @@ function normalizePopup(
     const tabIds = [...popupTabs]
       .sort((left, right) => left.index - right.index)
       .flatMap((tab) => (tab.id === undefined ? [] : [tab.id]));
+    if (restoredWindows.has(popupWindowId) || tabIds.some(id => restoringTabs.has(id))) return;
     if (tabIds.length === 0) {
       recordDiagnostic(
         "error",
@@ -1087,6 +1095,8 @@ function normalizePopup(
       return;
     }
 
+    const { incognito, left, top, width, height } = popup;
+    popupOrigins.set(popupWindowId, { incognito, left, top, width, height });
     const moveToFallback = (onComplete: () => void): void => {
       if (!popupOperationIsActive(operationGeneration)) {
         onComplete();
@@ -1221,7 +1231,40 @@ function openTabAtEnd(windowId: number): void {
   pending.add(creation);
 }
 
+function restorePopup(tabId: number, done: (success: boolean) => void): void {
+  if (restoringTabs.has(tabId)) return done(false);
+  restoringTabs.add(tabId);
+  const key = `popupOrigin:${tabId}`;
+  chrome.storage.session.get({ [key]: null }, items => {
+    const origin = items[key] as (chrome.windows.Bounds & { incognito: boolean }) | null;
+    if (consumeLastError() || !origin) {
+      restoringTabs.delete(tabId);
+      return done(false);
+    }
+    chrome.windows.create({ ...origin, tabId, type: "popup", focused: true }, window => {
+      restoringTabs.delete(tabId);
+      if (consumeLastError() || window?.id === undefined) return done(false);
+      restoredWindows.add(window.id);
+      chrome.storage.session.remove(key);
+      done(true);
+    });
+  });
+}
+
+chrome.runtime.onMessage.addListener((message, _sender, respond) => {
+  if (message?.action !== "restore-popup" || typeof message.tabId !== "number") return;
+  restorePopup(message.tabId, respond);
+  return true;
+});
+
 chrome.commands.onCommand.addListener((command, tab) => {
+  if (command === "restore-popup") {
+    if (tab?.id !== undefined) restorePopup(tab.id, () => {});
+    else chrome.tabs.query({ active: true, currentWindow: true }, tabs => {
+      if (!consumeLastError() && tabs[0]?.id !== undefined) restorePopup(tabs[0].id, () => {});
+    });
+    return;
+  }
   if (command !== "open-tab-at-end" || !enabled || !newTabNextToCurrent) return;
   if (tab) {
     openTabAtEnd(tab.windowId);
@@ -1255,6 +1298,7 @@ chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  chrome.storage.session.remove(`popupOrigin:${tabId}`);
   endTabIds.delete(tabId);
   pendingNewTabUrls.delete(tabId);
   let changed = movedPopupTabsByOpener.delete(tabId);
@@ -1279,6 +1323,8 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 });
 
 chrome.windows.onRemoved.addListener((windowId) => {
+  restoredWindows.delete(windowId);
+  popupOrigins.delete(windowId);
   normalWindowObservation += 1;
   const activeTabsChanged = activeTabByWindow.delete(windowId);
   previousActiveTabByWindow.delete(windowId);

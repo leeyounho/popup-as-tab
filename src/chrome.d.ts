@@ -9,6 +9,7 @@ declare namespace chrome {
     function clear(name: string): Promise<boolean>;
   }
   namespace runtime {
+    const onMessage: Event<(message: { action?: string; tabId?: number }, sender: unknown, respond: (success: boolean) => void) => boolean | undefined>;
     const lastError: { message?: string } | undefined;
     const onInstalled: Event<() => void>;
     const onStartup: Event<() => void>;
@@ -24,6 +25,7 @@ declare namespace chrome {
       function set(items: Record<string, unknown>, callback?: () => void): void;
     }
     namespace session {
+      function remove(key: string): void;
       function get(keys: Record<string, unknown>, callback: (items: Record<string, unknown>) => void): void;
       function set(items: Record<string, unknown>, callback?: () => void): void;
     }
@@ -36,7 +38,9 @@ declare namespace chrome {
   namespace windows {
     const WINDOW_ID_NONE: number;
     type WindowType = "normal" | "popup" | "panel" | "app" | "devtools";
-    interface Window { id?: number; focused: boolean; incognito: boolean; type?: WindowType; }
+    interface Bounds { left?: number; top?: number; width?: number; height?: number; }
+    interface Window extends Bounds { id?: number; focused: boolean; incognito: boolean; type?: WindowType; }
+    function create(options: Bounds & { tabId: number; type: "popup"; focused: boolean; incognito: boolean }, callback: (window?: Window) => void): void;
     const onCreated: Event<(window: Window) => void>;
     const onFocusChanged: Event<(windowId: number) => void>;
     const onRemoved: Event<(windowId: number) => void>;
@@ -66,7 +70,7 @@ declare namespace chrome {
       changeInfo: { url?: string },
       tab: Tab,
     ) => void>;
-    function query(queryInfo: { windowId?: number; active?: boolean }, callback: (tabs: Tab[]) => void): void;
+    function query(queryInfo: { windowId?: number; currentWindow?: boolean; active?: boolean }, callback: (tabs: Tab[]) => void): void;
     function create(properties: { windowId?: number; index: number; active: boolean }): Promise<Tab>;
     function get(tabId: number, callback: (tab: Tab) => void): void;
     function group(groupOptions: { tabIds: number | number[]; groupId?: number }, callback?: (groupId: number) => void): void;

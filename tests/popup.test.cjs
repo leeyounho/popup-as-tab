@@ -55,12 +55,16 @@ function createElement() {
 
 function createHarness({
   currentUrl,
+  converted = false,
   enabled = true,
   excludedUrls = [],
   popupPlacement = "openingOrder",
   newTabNextToCurrent = true,
 }) {
   const elements = new Map([
+    ["#restore-panel", { ...createElement(), hidden: true }],
+    ["#restore-popup", createElement()],
+    ["#restore-status", createElement()],
     ["#enabled", createElement()],
     ["#popup-placement", createElement()],
     ["#new-tab-next-to-current", createElement()],
@@ -70,10 +74,12 @@ function createHarness({
     ["#rule-count", createElement()],
   ]);
   const storageSets = [];
+  const messages = [];
   const timers = new Map();
   let nextTimerId = 1;
   const windowListeners = new Map();
   const popupWindow = {
+    close() { this.closed = true; },
     addEventListener(type, listener) {
       windowListeners.set(type, listener);
     },
@@ -89,8 +95,19 @@ function createHarness({
   }
 
   const chrome = {
-    runtime: { lastError: undefined },
+    runtime: {
+      lastError: undefined,
+      sendMessage(message, respond) {
+        messages.push({ ...message });
+        respond(true);
+      },
+    },
     storage: {
+      session: {
+        get(defaults, callback) {
+          callback({ ...defaults, "popupOrigin:7": converted ? { incognito: false } : null });
+        },
+      },
       local: {
         get(defaults, callback) {
           callback({
@@ -109,7 +126,7 @@ function createHarness({
     },
     tabs: {
       query(_queryInfo, callback) {
-        callback(currentUrl ? [{ url: currentUrl }] : []);
+        callback(currentUrl ? [{ id: 7, url: currentUrl }] : []);
       },
     },
   };
@@ -135,8 +152,18 @@ function createHarness({
     },
   });
 
-  return { elements, flushTimers, popupWindow, storageSets, timers };
+  return { elements, flushTimers, messages, popupWindow, storageSets, timers };
 }
+
+test("the restore button appears only on a converted tab and restores that tab", () => {
+  const currentUrl = "https://example.test/";
+  assert.equal(createHarness({ currentUrl }).elements.get("#restore-panel").hidden, true);
+  const menu = createHarness({ currentUrl, converted: true });
+  assert.equal(menu.elements.get("#restore-panel").hidden, false);
+  menu.elements.get("#restore-popup").emit("click");
+  assert.deepEqual(menu.messages, [{ action: "restore-popup", tabId: 7 }]);
+  assert.equal(menu.popupWindow.closed, true);
+});
 
 test("Exclude saves a protocol-independent path without query parameters or fragments", () => {
   const harness = createHarness({

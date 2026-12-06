@@ -197,6 +197,26 @@ chrome.storage.local.get({
 
 chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
   const queryError = chrome.runtime.lastError?.message;
+  const tabId = tabs[0]?.id;
+  if (!queryError && tabId !== undefined) {
+    const key = `popupOrigin:${tabId}`;
+    chrome.storage.session.get({ [key]: null }, items => {
+      if (chrome.runtime.lastError || !items[key]) return;
+      document.querySelector("#restore-panel").hidden = false;
+      const button = document.querySelector("#restore-popup");
+      button.addEventListener("click", () => {
+        button.disabled = true;
+        chrome.runtime.sendMessage({ action: "restore-popup", tabId }, success => {
+          if (!chrome.runtime.lastError && success) {
+            window.close();
+            return;
+          }
+          button.disabled = false;
+          document.querySelector("#restore-status").textContent = "Could not restore the popup. Try again.";
+        });
+      });
+    });
+  }
   const rawUrl = tabs[0]?.url;
   if (queryError || !rawUrl) {
     currentPage = { kind: "unavailable" };

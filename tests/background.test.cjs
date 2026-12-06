@@ -57,6 +57,7 @@ function createHarness(options = {}) {
   const events = {
     alarm: createEvent(),
     command: createEvent(),
+    message: createEvent(),
     installed: createEvent(),
     startup: createEvent(),
     storageChanged: createEvent(),
@@ -71,6 +72,7 @@ function createHarness(options = {}) {
 
   let pendingLastError;
   const runtime = {
+    onMessage: events.message,
     onInstalled: events.installed,
     onStartup: events.startup,
     get lastError() {
@@ -129,6 +131,9 @@ function createHarness(options = {}) {
         },
       },
       session: {
+        remove(key) {
+          delete sessionStored[key];
+        },
         get(defaults, callback) {
           const result = {};
           for (const [key, fallback] of Object.entries(defaults)) {
@@ -155,6 +160,7 @@ function createHarness(options = {}) {
       },
     },
     windows: {
+      create: options.createWindow,
       WINDOW_ID_NONE: -1,
       onCreated: events.windowCreated,
       onFocusChanged: events.windowFocusChanged,
@@ -334,6 +340,38 @@ function normalWindow(id, incognito = false) {
 
 function popupWindow(id, incognito = false) {
   return { id, focused: true, incognito, type: "popup" };
+}
+
+for (const eventFirst of [true, false]) {
+  test(`restore the converted tab when windowCreated arrives ${eventFirst ? "before" : "after"} create callback`, () => {
+    const source = { ...popupWindow(2), left: 40, top: 50, width: 600, height: 400 };
+    let creations = 0;
+    const harness = createHarness({
+      windows: [normalWindow(1), source],
+      tabs: [{ id: 10, windowId: 1, active: true }, { id: 20, windowId: 2, active: true }],
+      createWindow(options, callback) {
+        creations++;
+        assert.deepEqual({ ...options }, {
+          incognito: false, left: 40, top: 50, width: 600, height: 400,
+          tabId: 20, type: "popup", focused: true,
+        });
+        const restored = popupWindow(3);
+        harness.tabMap.get(20).windowId = 3;
+        harness.windowMap.set(3, restored);
+        if (eventFirst) harness.events.windowCreated.emit(restored);
+        callback(restored);
+        if (!eventFirst) harness.events.windowCreated.emit(restored);
+      },
+    });
+    harness.events.windowCreated.emit(source);
+    assert.equal(harness.tabMap.get(20).windowId, 1);
+    harness.events.command.emit("restore-popup", { id: 10 });
+    harness.events.command.emit("restore-popup", { id: 20 });
+    harness.events.command.emit("restore-popup", { id: 20 });
+    assert.equal(creations, 1);
+    assert.equal(harness.tabMap.get(20).windowId, 3);
+    assert.equal(harness.sessionStored["popupOrigin:20"], undefined);
+  });
 }
 
 test("loads initial settings and displays the action badge", () => {
