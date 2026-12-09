@@ -1,4 +1,10 @@
 declare namespace chrome {
+  namespace permissions {
+    function contains(request: { permissions: string[] }, callback: (granted: boolean) => void): void;
+  }
+  namespace management {
+    function get(id: string, callback: (info?: { optionsUrl: string }) => void): void;
+  }
   namespace commands {
     const onCommand: Event<(command: string, tab?: tabs.Tab) => void>;
   }

@@ -14,6 +14,7 @@ Popup as Tab converts popup windows into regular tabs in your current browser wi
 ## Permissions
 
 - `alarms`: clears temporary diagnostic badges after a set time, even if the service worker restarts.
+- Extension management tabs and embedded options follow **New tab position** by default. For standalone options tabs, click **Allow detection of standalone options pages** in the popup to grant the optional `management` permission.
 - `storage`: saves the enabled state, placement preferences, exclusion rules, diagnostics, and session state.
 - `tabs`: identifies, reads, moves, orders, activates, and groups popup and New Tab pages.
 

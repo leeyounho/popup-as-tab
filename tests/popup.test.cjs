@@ -60,6 +60,8 @@ function createHarness({
   excludedUrls = [],
   popupPlacement = "openingOrder",
   newTabNextToCurrent = true,
+  grantPermission = true,
+  failSettingsWrite = false,
 }) {
   const elements = new Map([
     ["#restore-panel", { ...createElement(), hidden: true }],
@@ -68,6 +70,9 @@ function createHarness({
     ["#enabled", createElement()],
     ["#popup-placement", createElement()],
     ["#new-tab-next-to-current", createElement()],
+    ["#include-extension-settings", createElement()],
+    ["#options-permission-row", createElement()],
+    ["#allow-options", createElement()],
     ["#excluded-urls", createElement()],
     ["#add-current-page", createElement()],
     ["#add-current-label", createElement()],
@@ -95,6 +100,10 @@ function createHarness({
   }
 
   const chrome = {
+    permissions: {
+      contains(_permission, callback) { callback(false); },
+      request(_permission, callback) { callback(grantPermission); },
+    },
     runtime: {
       lastError: undefined,
       sendMessage(message, respond) {
@@ -120,7 +129,9 @@ function createHarness({
         },
         set(items, callback) {
           storageSets.push(items);
+          if (failSettingsWrite) chrome.runtime.lastError = { message: "Write failed" };
           callback?.();
+          chrome.runtime.lastError = undefined;
         },
       },
     },
@@ -297,6 +308,54 @@ test("the New Tab position select loads and persists the selected behavior", () 
   );
   assert.equal(placementSelect.value, "beside");
   assert.equal(placementSelect.disabled, false);
+});
+
+test("extension settings tabs are included by default and can be turned off", () => {
+  const harness = createHarness({ currentUrl: "chrome://extensions/" });
+  const input = harness.elements.get("#include-extension-settings");
+  assert.equal(input.checked, true);
+  input.checked = false;
+  input.emit("change");
+  assert.deepEqual(JSON.parse(JSON.stringify(harness.storageSets)), [{ includeExtensionSettings: false }]);
+});
+
+test("the popup offers the optional permission until it is granted", () => {
+  const h = createHarness({ currentUrl: "chrome://extensions/" });
+  const row = h.elements.get("#options-permission-row");
+  assert.equal(row.hidden, false);
+  h.elements.get("#allow-options").emit("click");
+  assert.equal(row.hidden, true);
+});
+
+test("the permission button follows the selected new tab position", () => {
+  const h = createHarness({ currentUrl: "chrome://extensions/", newTabNextToCurrent: false });
+  const row = h.elements.get("#options-permission-row");
+  const placement = h.elements.get("#new-tab-next-to-current");
+  assert.equal(row.hidden, true);
+  placement.value = "beside";
+  placement.emit("change");
+  assert.equal(row.hidden, false);
+  placement.value = "default";
+  placement.emit("change");
+  assert.equal(row.hidden, true);
+});
+
+test("denying optional access keeps the retry button and the placement preference", () => {
+  const h = createHarness({ currentUrl: "chrome://extensions/", grantPermission: false });
+  h.elements.get("#allow-options").emit("click");
+  assert.equal(h.elements.get("#options-permission-row").hidden, false);
+  assert.equal(h.elements.get("#include-extension-settings").checked, true);
+  assert.equal(h.storageSets.length, 0);
+});
+
+test("a failed extension settings write restores the switch and permission button", () => {
+  const h = createHarness({ currentUrl: "chrome://extensions/", failSettingsWrite: true });
+  const input = h.elements.get("#include-extension-settings");
+  input.checked = false;
+  input.emit("change");
+  assert.equal(input.checked, true);
+  assert.equal(input.disabled, false);
+  assert.equal(h.elements.get("#options-permission-row").hidden, false);
 });
 
 test("the position selects are unavailable while the extension is off", () => {

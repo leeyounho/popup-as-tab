@@ -92,6 +92,14 @@ function createHarness(options = {}) {
   }
 
   const chrome = {
+    permissions: {
+      contains(_permission, callback) { callback(options.managementGranted !== false); },
+    },
+    management: {
+      get(id, callback) {
+        callback({ optionsUrl: "chrome-extension://" + id + "/preferences/index.html" });
+      },
+    },
     commands: { onCommand: events.command },
     alarms: {
       onAlarm: events.alarm,
@@ -653,6 +661,178 @@ test("places a newly created New Tab page directly after the current tab", () =>
   assert.equal(harness.tabMap.get(102).index, 2);
 });
 
+test("extension options and management tabs follow the selected placement when included", () => {
+  for (const [url, storage, moves] of [
+    ["chrome://extensions/?options=sample", {}, 1],
+    ["edge://extensions/", {}, 1],
+    ["chrome-extension://sample/preferences/index.html#general", {}, 1],
+    ["chrome-extension://sample/other.html", {}, 0],
+    ["chrome://settings/", {}, 0],
+    ["chrome://extensions/", { includeExtensionSettings: false }, 0],
+    ["chrome-extension://sample/preferences/index.html", { newTabNextToCurrent: false }, 0],
+    ["chrome://newtab/", { includeExtensionSettings: false }, 1],
+  ]) {
+    const harness = createHarness({
+      storage,
+      windows: [normalWindow(10)],
+      tabs: [
+        { id: 100, windowId: 10, index: 0, active: true },
+        { id: 101, windowId: 10, index: 1 },
+      ],
+    });
+    const tab = { id: 102, windowId: 10, index: 2, active: true };
+    harness.tabMap.set(102, tab);
+    harness.events.tabCreated.emit({ ...tab });
+    tab.url = url;
+    harness.events.tabUpdated.emit(tab.id, { url }, tab);
+    assert.equal(harness.calls.moves.length, moves, url);
+    if (moves) assert.equal(tab.index, 1);
+  }
+});
+
+test("a queued management tab keeps the reference from creation if focus changes during startup", () => {
+  const h = createHarness({
+    windows: [normalWindow(10)], deferInitialStorageGet: true,
+    tabs: [{ id: 1, windowId: 10, index: 0, active: true }, { id: 2, windowId: 10, index: 1 }],
+  });
+  const tab = { id: 3, windowId: 10, index: 2, url: "chrome://extensions/" };
+  h.tabMap.set(3, tab);
+  h.events.tabCreated.emit({ ...tab });
+  h.events.tabActivated.emit({ windowId: 10, tabId: 2 });
+  h.flushInitialStorageGet();
+  assert.equal(tab.index, 1);
+});
+
+test("turning the extension off cancels a tab waiting for its destination", () => {
+  const h = createHarness({
+    windows: [normalWindow(10)],
+    tabs: [{ id: 1, windowId: 10, index: 0, active: true }, { id: 2, windowId: 10, index: 1 }],
+  });
+  const tab = { id: 3, windowId: 10, index: 2, url: "about:blank" };
+  h.tabMap.set(3, tab);
+  h.events.tabCreated.emit({ ...tab });
+  for (const newValue of [false, true]) h.events.storageChanged.emit({ enabled: { newValue } }, "local");
+  tab.url = "chrome://extensions/";
+  h.events.tabUpdated.emit(3, { url: tab.url }, { ...tab });
+  assert.equal(h.calls.moves.length, 0);
+});
+
+test("uses the pending management URL both during and after worker initialization", () => {
+  for (const coldStart of [true, false]) {
+    const h = createHarness({
+      windows: [normalWindow(10)], deferInitialStorageGet: coldStart,
+      tabs: [{ id: 1, windowId: 10, index: 0, active: true }, { id: 2, windowId: 10, index: 1 }],
+    });
+    const tab = { id: 3, windowId: 10, index: 2, url: "about:blank" };
+    h.tabMap.set(tab.id, tab);
+    h.events.tabCreated.emit({ ...tab });
+    tab.url = "https://first.example/";
+    tab.pendingUrl = "chrome://extensions/";
+    h.events.tabUpdated.emit(tab.id, { url: tab.url }, { ...tab });
+    if (coldStart) h.flushInitialStorageGet();
+    assert.deepEqual(h.calls.moves, [{ tabIds: [3], windowId: 10, index: 1 }]);
+  }
+});
+
+test("rechecks a standalone options page by its extension and document path", () => {
+  const optionsUrl = "chrome-extension://sample/preferences/index.html";
+  for (const [nextUrl, expectedMoves] of [
+    [optionsUrl + "#general", 1],
+    [optionsUrl + "?section=advanced", 1],
+    ["chrome-extension://other/preferences/index.html", 0],
+    ["chrome-extension://sample/account.html", 0],
+    ["https://sample/preferences/index.html", 0],
+  ]) {
+    const h = createHarness({
+      windows: [normalWindow(10)], deferWindowQueries: true,
+      tabs: [{ id: 1, windowId: 10, index: 0, active: true }, { id: 2, windowId: 10, index: 1 }],
+    });
+    const tab = { id: 3, windowId: 10, index: 2, url: optionsUrl };
+    h.tabMap.set(tab.id, tab);
+    h.events.tabCreated.emit({ ...tab });
+    tab.pendingUrl = nextUrl;
+    h.flushNextQuery();
+    assert.equal(h.calls.moves.length, expectedMoves, nextUrl);
+  }
+});
+
+test("rechecks the extension switch and destination after a delayed tab query", () => {
+  for (const change of ["disable", "navigate"]) {
+    const h = createHarness({
+      windows: [normalWindow(10)], deferWindowQueries: true,
+      tabs: [{ id: 1, windowId: 10, index: 0, active: true }, { id: 2, windowId: 10, index: 1 }],
+    });
+    const tab = { id: 3, windowId: 10, index: 2, url: "chrome://extensions/" };
+    h.tabMap.set(3, tab);
+    h.events.tabCreated.emit({ ...tab });
+    assert.equal(h.pendingQueries.length, 1);
+    if (change === "disable") h.events.storageChanged.emit({ includeExtensionSettings: { newValue: false } }, "local");
+    else tab.pendingUrl = "https://example.org/";
+    h.flushNextQuery();
+    assert.equal(h.calls.moves.length, 0, change);
+  }
+});
+
+test("prioritizes the pending destination and supports operation without management permission", () => {
+  for (const [pendingUrl, includeExtensionSettings, expectedMoves] of [
+    ["chrome://extensions/", false, 0],
+    ["chrome-extension://sample/preferences/index.html", true, 0],
+    ["chrome://extensions/", true, 1],
+  ]) {
+    const h = createHarness({
+      windows: [normalWindow(10)], managementGranted: false, storage: { includeExtensionSettings },
+      tabs: [{ id: 1, windowId: 10, index: 0, active: true }, { id: 2, windowId: 10, index: 1 }],
+    });
+    const tab = { id: 3, windowId: 10, index: 2, url: "chrome://newtab/", pendingUrl };
+    h.tabMap.set(3, tab);
+    h.events.tabCreated.emit({ ...tab });
+    assert.equal(h.calls.moves.length, expectedMoves);
+  }
+});
+
+test("a settings toggle cannot revive a pending placement, and unrelated settings leave ordinary tabs alone", () => {
+  for (const stage of ["startup", "url", "query"]) {
+    for (const setting of ["enabled", "newTabNextToCurrent", "includeExtensionSettings"]) {
+      for (const url of ["chrome://extensions/", "chrome://newtab/"]) {
+        const h = createHarness({
+          windows: [normalWindow(10)], deferInitialStorageGet: stage === "startup", deferWindowQueries: true,
+          tabs: [{ id: 1, windowId: 10, index: 0, active: true }, { id: 2, windowId: 10, index: 1 }],
+        });
+        const tab = { id: 3, windowId: 10, index: 2, url: stage === "url" ? "about:blank" : url };
+        h.tabMap.set(3, tab);
+        h.events.tabCreated.emit({ ...tab });
+        for (const newValue of [false, true]) {
+          h.events.storageChanged.emit({ [setting]: { newValue } }, "local");
+        }
+        tab.url = url;
+        h.events.tabUpdated.emit(3, { url }, { ...tab });
+        if (stage === "startup") h.flushInitialStorageGet();
+        h.flushNextQuery();
+        const shouldMove = setting === "includeExtensionSettings" && url === "chrome://newtab/";
+        assert.equal(h.calls.moves.length, Number(shouldMove), [stage, setting, url].join(" "));
+      }
+    }
+  }
+});
+
+test("closing a captured reference during startup does not redirect placement to another tab", () => {
+  const h = createHarness({
+    windows: [normalWindow(10)], deferInitialStorageGet: true,
+    tabs: [
+      { id: 1, windowId: 10, index: 0, active: true },
+      { id: 2, windowId: 10, index: 1 }, { id: 3, windowId: 10, index: 2 },
+    ],
+  });
+  const tab = { id: 4, windowId: 10, index: 3, url: "chrome://extensions/" };
+  h.tabMap.set(4, tab);
+  h.events.tabCreated.emit({ ...tab });
+  h.tabMap.delete(1);
+  h.events.tabRemoved.emit(1);
+  h.events.tabActivated.emit({ windowId: 10, tabId: 2 });
+  h.flushInitialStorageGet();
+  assert.equal(h.calls.moves.length, 0);
+});
+
 test("leaves New Tab pages at the browser default position when placement is off", () => {
   const harness = createHarness({
     storage: { newTabNextToCurrent: false },
@@ -777,6 +957,42 @@ test("adds a New Tab page to the current tab group and keeps it adjacent", () =>
   assert.deepEqual(harness.calls.moves.slice(-2).map(({ index }) => index), [2, 1]);
   assert.deepEqual(harness.calls.groups.at(-1), { tabIds: [103], groupId: 7 });
   assert.equal(harness.tabMap.get(103).index, 1);
+});
+
+test("group placement rechecks a reordered, regrouped, or closed reference tab", () => {
+  for (const change of ["reorder", "regroup", "close", "disable"]) {
+    const h = createHarness({
+      windows: [normalWindow(10)], deferMoves: true,
+      tabs: [
+        { id: 1, windowId: 10, index: 0, active: true, groupId: 7 },
+        { id: 2, windowId: 10, index: 1, groupId: 7 },
+        { id: 3, windowId: 10, index: 2 },
+      ],
+    });
+    const tab = { id: 4, windowId: 10, index: 3, url: "chrome://extensions/" };
+    h.tabMap.set(4, tab);
+    h.events.tabCreated.emit({ ...tab });
+    assert.equal(h.pendingMoves.length, 1);
+    if (change === "reorder") {
+      h.tabMap.get(1).index = 1;
+      h.tabMap.get(2).index = 0;
+    } else if (change === "regroup") {
+      h.tabMap.get(1).groupId = -1;
+    } else if (change === "close") {
+      h.tabMap.delete(1);
+      h.events.tabRemoved.emit(1);
+    } else {
+      h.events.storageChanged.emit({ includeExtensionSettings: { newValue: false } }, "local");
+    }
+    h.flushNextMove();
+    h.flushNextMove();
+    if (change === "reorder") {
+      assert.equal(tab.groupId, 7);
+      assert.equal(tab.index, h.tabMap.get(1).index + 1);
+    } else {
+      assert.equal(h.calls.groups.length, 0, change);
+    }
+  }
 });
 
 test("places a New Tab page after the pinned tab area", () => {

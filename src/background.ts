@@ -3,6 +3,7 @@ const LAST_DIAGNOSTIC_KEY = "lastDiagnostic";
 const EXCLUDED_URLS_KEY = "excludedUrls";
 const POPUP_PLACEMENT_KEY = "popupPlacement";
 const NEW_TAB_NEXT_TO_CURRENT_KEY = "newTabNextToCurrent";
+const INCLUDE_EXTENSION_SETTINGS_KEY = "includeExtensionSettings";
 const MOVED_POPUP_TABS_KEY = "movedPopupTabsByOpener";
 const ACTIVE_TABS_KEY = "activeTabsByWindow";
 const DIAGNOSTIC_BADGE_ALARM = "diagnosticBadgeExpiry";
@@ -41,6 +42,7 @@ let enabledChangeVersion = 0;
 let excludedUrlsChangeVersion = 0;
 let popupPlacementChangeVersion = 0;
 let newTabPlacementChangeVersion = 0;
+let extensionSettingsChangeVersion = 0;
 let activeTabChangeVersion = 0;
 let normalWindowObservation = 0;
 let popupOperationGeneration = 0;
@@ -48,19 +50,22 @@ let settingsLoadGeneration = 0;
 let excludedUrls: string[] = [];
 let popupPlacement: PopupPlacement = OPENING_ORDER_POPUP_PLACEMENT;
 let newTabNextToCurrent = true;
+let includeExtensionSettings = true;
 const lastNormalWindow = new Map<boolean, number>();
 const pendingPopups: chrome.windows.Window[] = [];
-const pendingCreatedTabs: chrome.tabs.Tab[] = [];
+interface NewTabPlacement {
+  tab: chrome.tabs.Tab;
+  referenceTabId?: number;
+  settingsAllow: (extensionPage: boolean) => boolean;
+}
+const pendingCreatedTabs = new Map<number, NewTabPlacement>();
 const queuedEndTabWindows: number[] = [];
 const endTabCreationsByWindow = new Map<number, Set<Promise<void>>>();
 const endTabIds = new Set<number>();
 const restoringTabs = new Set<number>();
 const restoredWindows = new Set<number>();
 const popupOrigins = new Map<number, chrome.windows.Bounds & { incognito: boolean }>();
-const pendingNewTabUrls = new Map<number, {
-  tab: chrome.tabs.Tab;
-  referenceTabId?: number;
-}>();
+const pendingNewTabUrls = new Map<number, NewTabPlacement>();
 type MoveTask = (done: () => void) => void;
 const openerMoveQueues = new Map<number, MoveTask[]>();
 const movedPopupTabsByOpener = new Map<number, Set<number>>();
@@ -84,7 +89,11 @@ function consumeLastError(): boolean {
 
 function applyEnabled(nextEnabled: boolean): void {
   if (enabled !== nextEnabled) popupOperationGeneration += 1;
-  if (!nextEnabled) queuedEndTabWindows.length = 0;
+  if (!nextEnabled) {
+    queuedEndTabWindows.length = 0;
+    pendingCreatedTabs.clear();
+    pendingNewTabUrls.clear();
+  }
   enabled = nextEnabled;
 }
 
@@ -278,12 +287,14 @@ function loadSettingsAttempt(attempt: number, loadGeneration: number): void {
   const excludedVersionAtRequest = excludedUrlsChangeVersion;
   const popupPlacementVersionAtRequest = popupPlacementChangeVersion;
   const newTabPlacementVersionAtRequest = newTabPlacementChangeVersion;
+  const extensionSettingsVersionAtRequest = extensionSettingsChangeVersion;
   chrome.storage.local.get({
     [ENABLED_KEY]: true,
     [LAST_DIAGNOSTIC_KEY]: null,
     [EXCLUDED_URLS_KEY]: [],
     [POPUP_PLACEMENT_KEY]: OPENING_ORDER_POPUP_PLACEMENT,
     [NEW_TAB_NEXT_TO_CURRENT_KEY]: true,
+    [INCLUDE_EXTENSION_SETTINGS_KEY]: true,
   }, (items) => {
     const loadFailed = consumeLastError();
     if (loadGeneration !== settingsLoadGeneration) return;
@@ -324,6 +335,9 @@ function loadSettingsAttempt(attempt: number, loadGeneration: number): void {
       newTabNextToCurrent = items[NEW_TAB_NEXT_TO_CURRENT_KEY] !== false;
     }
 
+    if (extensionSettingsVersionAtRequest === extensionSettingsChangeVersion) {
+      includeExtensionSettings = items[INCLUDE_EXTENSION_SETTINGS_KEY] !== false;
+    }
     const diagnostic = items[LAST_DIAGNOSTIC_KEY] as
       | { status?: DiagnosticStatus; timestamp?: string }
       | null;
@@ -459,12 +473,12 @@ function finishInitialization(): void {
   if (settingsLoaded || !localSettingsLoaded || !placementStateLoaded) return;
   settingsLoaded = true;
   const queued = pendingPopups.splice(0);
-  const queuedTabs = pendingCreatedTabs.splice(0);
   if (enabled) {
     for (const popup of queued) normalizePopup(popup);
-    for (const tab of queuedTabs) handleCreatedTab(tab);
+    for (const placement of pendingCreatedTabs.values()) handleCreatedTab(placement);
     for (const windowId of queuedEndTabWindows.splice(0)) openTabAtEnd(windowId);
   }
+  pendingCreatedTabs.clear();
 }
 
 function persistMovedPopupTabs(): void {
@@ -911,8 +925,16 @@ function isNewTabPageUrl(rawUrl: string): boolean {
   }
 }
 
-function newTabUrlMayStillChange(urls: string[]): boolean {
-  return urls.length === 0 || urls.every((url) => url === "about:blank");
+function tabDestination(tab: chrome.tabs.Tab, changedUrl?: string): string | undefined {
+  const url = tab.pendingUrl || changedUrl || tab.url;
+  return url === "about:blank" ? undefined : url;
+}
+
+function matchesPlacementDestination(expected: string, actual?: string): boolean {
+  if (actual === expected) return true;
+  if (!actual || !/^(?:chrome|edge)-extension:\/\//i.test(expected)) return false;
+  // Standalone options pages can select a section with a query or fragment.
+  return expected.split(/[?#]/, 1)[0] === actual.split(/[?#]/, 1)[0];
 }
 
 function createdTabReferenceId(tab: chrome.tabs.Tab): number | undefined {
@@ -925,15 +947,15 @@ function createdTabReferenceId(tab: chrome.tabs.Tab): number | undefined {
     : rememberedTabId;
 }
 
-function handleCreatedTab(tab: chrome.tabs.Tab): void {
+function handleCreatedTab(placement: NewTabPlacement): void {
+  const { tab } = placement;
   if (!enabled || !newTabNextToCurrent || tab.id === undefined) return;
-  const urls = [tab.pendingUrl, tab.url]
-    .filter((url): url is string => Boolean(url));
-  const referenceTabId = createdTabReferenceId(tab);
-  if (urls.some(isNewTabPageUrl)) {
-    scheduleNewTabPlacement(tab, referenceTabId);
-  } else if (newTabUrlMayStillChange(urls)) {
-    pendingNewTabUrls.set(tab.id, { tab, referenceTabId });
+  placement.referenceTabId ??= createdTabReferenceId(tab);
+  const destination = tabDestination(tab);
+  if (!destination) {
+    pendingNewTabUrls.set(tab.id, placement);
+  } else {
+    considerTabPlacement(placement, destination);
   }
 }
 
@@ -944,34 +966,68 @@ function handlePendingNewTabUrl(
 ): void {
   const pending = pendingNewTabUrls.get(tabId);
   if (!pending) return;
-  const urls = [changeInfo.url, tab.pendingUrl, tab.url]
-    .filter((url): url is string => Boolean(url));
-  if (newTabUrlMayStillChange(urls)) return;
+  const destination = tabDestination(tab, changeInfo.url);
+  if (!destination) return;
 
   pendingNewTabUrls.delete(tabId);
-  if (enabled && newTabNextToCurrent && urls.some(isNewTabPageUrl)) {
-    scheduleNewTabPlacement(tab, pending.referenceTabId);
+  if (enabled && newTabNextToCurrent) {
+    considerTabPlacement(pending, destination);
   }
 }
 
-function scheduleNewTabPlacement(tab: chrome.tabs.Tab, referenceTabId?: number): void {
+function considerTabPlacement(placement: NewTabPlacement, rawUrl: string): void {
+  const extensionPage = !isNewTabPageUrl(rawUrl);
+  if (!placement.settingsAllow(extensionPage)) return;
+  if (!extensionPage) {
+    scheduleNewTabPlacement(placement, rawUrl);
+    return;
+  }
+  if (!/^(?:chrome|edge)(?:-extension)?:\/\//i.test(rawUrl)) return;
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return;
+  }
+  if ((url.protocol === "chrome:" || url.protocol === "edge:") && url.hostname === "extensions") {
+    scheduleNewTabPlacement(placement, rawUrl);
+  } else if (url.protocol === "chrome-extension:" || url.protocol === "edge-extension:") {
+    chrome.permissions.contains({ permissions: ["management"] }, (granted) => {
+      if (consumeLastError() || !granted || !includeExtensionSettings) return;
+      chrome.management?.get?.(url.hostname, (extension) => {
+        if (consumeLastError() || !includeExtensionSettings || !extension?.optionsUrl) return;
+        if (matchesPlacementDestination(extension.optionsUrl, rawUrl)) {
+          scheduleNewTabPlacement(placement, rawUrl);
+        }
+      });
+    });
+  }
+}
+
+function scheduleNewTabPlacement(placement: NewTabPlacement, destination: string): void {
   // onCreated can precede the create response. Only requests already issued in
   // this window could have created this tab.
-  const pending = endTabCreationsByWindow.get(tab.windowId);
+  const pending = endTabCreationsByWindow.get(placement.tab.windowId);
   if (pending) {
-    void Promise.all(pending).then(() => placeNewTabPageAfterCurrent(tab, referenceTabId));
+    void Promise.all(pending).then(() => placeNewTabPageAfterCurrent(placement, destination));
   } else {
-    placeNewTabPageAfterCurrent(tab, referenceTabId);
+    placeNewTabPageAfterCurrent(placement, destination);
   }
 }
 
 function placeNewTabPageAfterCurrent(
-  tab: chrome.tabs.Tab,
-  capturedReferenceTabId?: number,
+  placement: NewTabPlacement,
+  destination: string,
 ): void {
+  const { tab, referenceTabId } = placement;
   if (!enabled || !newTabNextToCurrent || tab.id === undefined) return;
   const tabId = tab.id;
   if (endTabIds.delete(tabId)) return;
+  const needsExtensionSettings = !isNewTabPageUrl(destination);
+  const canPlace = (current?: chrome.tabs.Tab): boolean => Boolean(
+    current && current.windowId === tab.windowId && placement.settingsAllow(needsExtensionSettings)
+    && matchesPlacementDestination(destination, tabDestination(current)),
+  );
 
   chrome.windows.get(tab.windowId, (window) => {
     if (
@@ -989,10 +1045,9 @@ function placeNewTabPageAfterCurrent(
     chrome.tabs.query({ windowId: tab.windowId }, (tabs) => {
       if (consumeLastError() || !enabled || !newTabNextToCurrent) return;
       const createdTab = tabs.find((candidate) => candidate.id === tabId);
-      if (!createdTab) return;
+      if (!createdTab || !canPlace(createdTab)) return;
 
-      const referenceTab = tabs.find((candidate) => candidate.id === capturedReferenceTabId)
-        ?? tabs.find((candidate) => candidate.id === previousTabId);
+      const referenceTab = tabs.find((candidate) => candidate.id === (referenceTabId ?? previousTabId));
       if (!referenceTab || referenceTab.id === tabId) return;
       if (!referenceTab.pinned && createdTab.pinned) return;
 
@@ -1017,12 +1072,24 @@ function placeNewTabPageAfterCurrent(
         .filter((candidate) => candidate.groupId === targetGroupId)
         .reduce((lastIndex, candidate) => Math.max(lastIndex, candidate.index), referenceTab.index);
       const safeIndex = lastGroupIndex + (createdTab.index > lastGroupIndex ? 1 : 0);
-      moveNewTab(tabId, tab.windowId, safeIndex, () => {
+      const withCurrentGroup = (action: (current: chrome.tabs.Tab, reference: chrome.tabs.Tab) => void): void => {
+        chrome.tabs.query({ windowId: tab.windowId }, (currentTabs) => {
+          if (consumeLastError()) return;
+          const current = currentTabs.find((candidate) => candidate.id === tabId);
+          const reference = currentTabs.find((candidate) => candidate.id === referenceTab.id);
+          if (current && canPlace(current) && reference?.groupId === targetGroupId) action(current, reference);
+        });
+      };
+      moveNewTab(tabId, tab.windowId, safeIndex, () => withCurrentGroup(() => {
         chrome.tabs.group({ tabIds: tabId, groupId: targetGroupId }, () => {
           if (consumeLastError()) return;
-          moveNewTab(tabId, tab.windowId, desiredIndex);
+          withCurrentGroup((current, reference) => {
+            if (current.groupId !== targetGroupId) return;
+            const index = reference.index + (current.index > reference.index ? 1 : 0);
+            if (current.index !== index) moveNewTab(tabId, tab.windowId, index);
+          });
         });
-      });
+      }));
     });
   });
 }
@@ -1283,14 +1350,35 @@ chrome.commands.onCommand.addListener((command, tab) => {
 });
 
 chrome.tabs.onCreated.addListener((tab) => {
+  if (tab.id === undefined || !enabled || !newTabNextToCurrent) return;
+  const enabledVersion = enabledChangeVersion;
+  const positionVersion = newTabPlacementChangeVersion;
+  const extensionVersion = extensionSettingsChangeVersion;
+  const placement: NewTabPlacement = {
+    tab,
+    referenceTabId: createdTabReferenceId(tab),
+    settingsAllow: (extensionPage) => enabled && newTabNextToCurrent
+      && enabledVersion === enabledChangeVersion && positionVersion === newTabPlacementChangeVersion
+      && (!extensionPage || (includeExtensionSettings && extensionVersion === extensionSettingsChangeVersion)),
+  };
   if (settingsLoaded) {
-    handleCreatedTab(tab);
+    handleCreatedTab(placement);
   } else {
-    pendingCreatedTabs.push(tab);
+    pendingCreatedTabs.set(tab.id, placement);
   }
 });
 
-chrome.tabs.onUpdated.addListener(handlePendingNewTabUrl);
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (!settingsLoaded) {
+    const queued = pendingCreatedTabs.get(tabId)?.tab;
+    if (queued && !tabDestination(queued)) {
+      queued.url = tabDestination(tab, changeInfo.url);
+      queued.pendingUrl = undefined;
+    }
+    return;
+  }
+  handlePendingNewTabUrl(tabId, changeInfo, tab);
+});
 
 chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
   rememberActiveTab(tabId, windowId);
@@ -1300,6 +1388,7 @@ chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   chrome.storage.session.remove(`popupOrigin:${tabId}`);
   endTabIds.delete(tabId);
+  pendingCreatedTabs.delete(tabId);
   pendingNewTabUrls.delete(tabId);
   let changed = movedPopupTabsByOpener.delete(tabId);
   for (const [openerTabId, tabIds] of movedPopupTabsByOpener) {
@@ -1359,9 +1448,14 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
     newTabPlacementChangeVersion += 1;
     newTabNextToCurrent = changes[NEW_TAB_NEXT_TO_CURRENT_KEY].newValue !== false;
     if (!newTabNextToCurrent) {
+      pendingCreatedTabs.clear();
       pendingNewTabUrls.clear();
       queuedEndTabWindows.length = 0;
     }
+  }
+  if (changes[INCLUDE_EXTENSION_SETTINGS_KEY]) {
+    extensionSettingsChangeVersion += 1;
+    includeExtensionSettings = changes[INCLUDE_EXTENSION_SETTINGS_KEY].newValue !== false;
   }
   if (changes[LAST_DIAGNOSTIC_KEY]) {
     const diagnostic = changes[LAST_DIAGNOSTIC_KEY].newValue as

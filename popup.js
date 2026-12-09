@@ -1,6 +1,11 @@
 const enabledInput = document.querySelector("#enabled");
 const popupPlacementSelect = document.querySelector("#popup-placement");
 const newTabPlacementSelect = document.querySelector("#new-tab-next-to-current");
+const extensionSettingsInput = document.querySelector("#include-extension-settings");
+const permissionRow = document.querySelector("#options-permission-row");
+const allowOptionsButton = document.querySelector("#allow-options");
+const managementPermission = { permissions: ["management"] };
+let hasManagementPermission = false;
 const excludedUrlsInput = document.querySelector("#excluded-urls");
 const addCurrentPageButton = document.querySelector("#add-current-page");
 const addCurrentPageLabel = document.querySelector("#add-current-label");
@@ -26,11 +31,15 @@ let busy = false;
 let extensionEnabled = false;
 let popupPlacementSaving = false;
 let newTabPlacementSaving = false;
+let extensionSettingsSaving = false;
 let excludedUrlsSaveTimer;
 let excludedUrlsSaveVersion = 0;
 
 function renderNewTabPlacementAvailability() {
   newTabPlacementSelect.disabled = !extensionEnabled || newTabPlacementSaving;
+  extensionSettingsInput.disabled = !extensionEnabled || extensionSettingsSaving;
+  permissionRow.hidden = !extensionEnabled || newTabPlacementSelect.value !== "beside"
+    || !extensionSettingsInput.checked || hasManagementPermission;
 }
 
 function renderPopupPlacementAvailability() {
@@ -179,11 +188,14 @@ chrome.storage.local.get({
   excludedUrls: [],
   popupPlacement: "openingOrder",
   newTabNextToCurrent: true,
+  includeExtensionSettings: true,
 }, (settings) => {
   void chrome.runtime.lastError;
   renderEnabled(settings.enabled !== false);
   renderPopupPlacement(settings.popupPlacement);
   renderNewTabPlacement(settings.newTabNextToCurrent !== false);
+  extensionSettingsInput.checked = settings.includeExtensionSettings !== false;
+  renderNewTabPlacementAvailability();
   savedExcludedUrls = Array.isArray(settings.excludedUrls)
     ? [...new Set(settings.excludedUrls
       .filter((rule) => typeof rule === "string")
@@ -265,6 +277,29 @@ newTabPlacementSelect.addEventListener("change", () => {
     if (error) {
       renderNewTabPlacement(!newTabNextToCurrent);
     }
+    renderNewTabPlacementAvailability();
+  });
+});
+
+chrome.permissions.contains(managementPermission, (granted) => {
+  hasManagementPermission = granted;
+  renderNewTabPlacementAvailability();
+});
+
+allowOptionsButton.addEventListener("click", () => {
+  chrome.permissions.request(managementPermission, (granted) => {
+    hasManagementPermission = !chrome.runtime.lastError && granted;
+    renderNewTabPlacementAvailability();
+  });
+});
+
+extensionSettingsInput.addEventListener("change", () => {
+  const includeExtensionSettings = extensionSettingsInput.checked;
+  extensionSettingsSaving = true;
+  renderNewTabPlacementAvailability();
+  chrome.storage.local.set({ includeExtensionSettings }, () => {
+    if (chrome.runtime.lastError) extensionSettingsInput.checked = !includeExtensionSettings;
+    extensionSettingsSaving = false;
     renderNewTabPlacementAvailability();
   });
 });

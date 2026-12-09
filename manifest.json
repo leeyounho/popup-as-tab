@@ -1,9 +1,10 @@
 {
   "manifest_version": 3,
   "name": "Popup as Tab",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Popup as Tab converts popup windows into regular tabs in your current browser window.",
   "permissions": ["alarms", "storage", "tabs"],
+  "optional_permissions": ["management"],
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",

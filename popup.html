@@ -60,6 +60,18 @@
         </select>
       </section>
 
+      <div class="setting-row">
+        <h2><label for="include-extension-settings">Include extension options and management</label></h2>
+        <div class="switch">
+          <input id="include-extension-settings" type="checkbox" role="switch" checked disabled>
+          <label for="include-extension-settings" class="switch-track" aria-hidden="true"></label>
+        </div>
+      </div>
+
+      <div id="options-permission-row" class="rules-panel" hidden>
+        <button id="allow-options" class="button button-secondary" type="button">Allow detection of standalone options pages</button>
+      </div>
+
       <section class="rules-panel" aria-labelledby="rules-title">
         <div class="rules-header">
           <h2 id="rules-title">Excluded <span id="rule-count" class="counter" aria-label="0 exclusion rules">0</span></h2>
